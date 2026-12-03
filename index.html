@@ -257,6 +257,14 @@
         #event-modal .event-dialog { width:min(440px,100%); background:var(--card-bg); color:var(--text-color); border-radius:10px; padding:18px; box-shadow:0 12px 40px #0005; }
         #event-modal label { display:block; font-size:12px; font-weight:700; margin:10px 0 4px; }
         #event-modal input, #event-modal textarea { box-sizing:border-box; width:100%; padding:9px; border:1px solid var(--border-color); border-radius:5px; background:var(--bg-light); color:var(--text-color); }
+        #event-employee-tools { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0; font-size:11px; }
+        #event-employee-tools button { border:0; background:transparent; color:var(--accent-blue); text-decoration:underline; cursor:pointer; padding:3px; font-size:11px; }
+        #event-employees-list { max-height:170px; overflow:auto; border:1px solid var(--border-color); border-radius:6px; padding:7px 9px; background:var(--bg-light); }
+        #event-employees-list .event-employee-option { display:flex; align-items:center; gap:8px; padding:5px 2px; font-size:12px; cursor:pointer; border-bottom:1px solid var(--border-color); }
+        #event-employees-list .event-employee-option:last-child { border-bottom:0; }
+        #event-employees-list input[type="checkbox"] { display:inline-block !important; flex:0 0 16px; width:16px !important; height:16px; margin:0 !important; padding:0 !important; accent-color:#ff7900; cursor:pointer; }
+        #event-employees-list label { display:block !important; flex:1; margin:0 !important; font-weight:500; cursor:pointer; }
+        #event-employee-count { font-weight:700; color:#d65b00; }
         #event-modal .event-actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; }
         @media print { #events-print-box { display:block !important; -webkit-print-color-adjust:exact; print-color-adjust:exact; } .event-marker { -webkit-print-color-adjust:exact; print-color-adjust:exact; } }
 
@@ -489,6 +497,9 @@
       <div class="event-dialog">
         <h3 id="event-modal-title" style="margin:0;color:#ff7900;">Ajouter un évènement</h3>
         <div id="event-target-label" style="font-size:12px;margin-top:5px;"></div>
+        <label>Personnel concerné (plusieurs choix possibles)</label>
+        <div id="event-employee-tools"><span id="event-employee-count">0 agent sélectionné</span><span><button type="button" onclick="setAllEventEmployees(true)">Tout cocher</button><button type="button" onclick="setAllEventEmployees(false)">Tout décocher</button></span></div>
+        <div id="event-employees-list"></div>
         <label for="event-title">Évènement / mission</label>
         <input id="event-title" type="text" placeholder="Ex. Animation marché de Noël">
         <label for="event-start">Horaire de début</label>
@@ -563,6 +574,7 @@
                 await fetchEmployees();
                 await fetchDetailedHours();
                 await loadYearDataFromSupabase();
+                await fetchPlanningEvents();
             } catch(e) {
                 console.error("Erreur critique d'initialisation:", e);
             }
@@ -1079,20 +1091,126 @@
             }
         }
 
-        // Évènements du planning : stockage local pour cette version de test.
-        // La synchronisation Supabase pourra être ajoutée après validation du fonctionnement.
-        let planningEvents = JSON.parse(localStorage.getItem('planningEventsV1') || '[]');
+        // Évènements du planning : une ligne Supabase par agent affecté,
+        // reliée à un même group_id pour conserver un évènement commun.
+        let planningEvents = [];
         let editingEventContext = null;
 
         function eventMonthKey() { return `${currentYear}-${String(currentMonthId + 1).padStart(2,'0')}`; }
         function getEventsForCurrentMonth() {
             return planningEvents.filter(ev => ev.monthKey === eventMonthKey());
         }
+
+        function mapSupabaseEvent(row) {
+            return {
+                id: row.group_id,
+                groupId: row.group_id,
+                monthKey: `${row.year}-${String(Number(row.month_id) + 1).padStart(2,'0')}`,
+                year: Number(row.year),
+                monthId: Number(row.month_id),
+                day: Number(row.day),
+                employee: row.employee_name,
+                title: row.title || '',
+                start: row.start_time || '',
+                end: row.end_time || '',
+                place: row.place || '',
+                notes: row.notes || ''
+            };
+        }
+
+        async function fetchPlanningEvents() {
+            const { data, error } = await supabaseClient
+                .from('planning_events')
+                .select('*')
+                .eq('year', currentYear);
+            if (error) {
+                console.error("Chargement des évènements Supabase impossible :", error.message);
+                alert("Impossible de charger les évènements. Vérifie que la table planning_events a bien été créée dans Supabase.");
+                planningEvents = [];
+                return;
+            }
+            planningEvents = (data || []).map(mapSupabaseEvent);
+
+            // Reprise facultative des évènements de test stockés localement,
+            // uniquement si aucune donnée n'existe encore pour cette année dans Supabase.
+            const localEvents = JSON.parse(localStorage.getItem('planningEventsV1') || '[]')
+                .filter(ev => Number(ev.year) === Number(currentYear));
+            if (planningEvents.length === 0 && localEvents.length > 0) {
+                const groups = localEvents.map((ev, index) => ({
+                    group_id: createEventGroupId(),
+                    year: Number(ev.year),
+                    month_id: Number(ev.monthId),
+                    day: Number(ev.day),
+                    employee_name: ev.employee,
+                    title: ev.title,
+                    start_time: ev.start || null,
+                    end_time: ev.end || null,
+                    place: ev.place || null,
+                    notes: ev.notes || null
+                }));
+                const { error: migrationError } = await supabaseClient.from('planning_events').insert(groups);
+                if (!migrationError) planningEvents = groups.map(mapSupabaseEvent);
+                else console.warn("Migration des anciens évènements locaux non effectuée :", migrationError.message);
+            }
+        }
+
+        function updateEventEmployeeCount() {
+            const checked = document.querySelectorAll('.event-employee-checkbox:checked').length;
+            const count = document.getElementById('event-employee-count');
+            if (count) count.textContent = `${checked} agent${checked > 1 ? 's' : ''} sélectionné${checked > 1 ? 's' : ''}`;
+        }
+
+        function setAllEventEmployees(checked) {
+            document.querySelectorAll('.event-employee-checkbox').forEach(input => { input.checked = checked; });
+            updateEventEmployeeCount();
+        }
+
+        function renderEventEmployeePicker(selectedNames = []) {
+            const container = document.getElementById('event-employees-list');
+            if (!container) return;
+            container.innerHTML = '';
+            const names = Object.keys(employeeTypes)
+                .filter(name => isEmployeeVisibleInMonth(name, currentYear, currentMonthId))
+                .sort((a,b) => a.localeCompare(b, 'fr'));
+
+            names.forEach((name, index) => {
+                const row = document.createElement('div');
+                row.className = 'event-employee-option';
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.id = `event-employee-${index}`;
+                checkbox.value = name;
+                checkbox.checked = selectedNames.includes(name);
+                checkbox.className = 'event-employee-checkbox';
+                checkbox.addEventListener('change', updateEventEmployeeCount);
+                const label = document.createElement('label');
+                label.htmlFor = checkbox.id;
+                label.textContent = name;
+                row.appendChild(checkbox);
+                row.appendChild(label);
+                row.addEventListener('click', (event) => {
+                    if (event.target !== checkbox && event.target !== label) checkbox.checked = !checkbox.checked;
+                    updateEventEmployeeCount();
+                });
+                container.appendChild(row);
+            });
+            if (!names.length) container.textContent = 'Aucun personnel actif pour ce mois.';
+            updateEventEmployeeCount();
+        }
+
         function openEventModal(employee, day) {
             if (!isAdmin) return;
-            editingEventContext = { employee, day, monthKey: eventMonthKey() };
-            const existing = planningEvents.find(ev => ev.monthKey === editingEventContext.monthKey && ev.employee === employee && Number(ev.day) === Number(day));
-            document.getElementById('event-target-label').textContent = `${employee} — ${day} ${monthsMeta[currentMonthId].name} ${currentYear}`;
+            const monthKey = eventMonthKey();
+            const existing = planningEvents.find(ev => ev.monthKey === monthKey && ev.employee === employee && Number(ev.day) === Number(day));
+            const groupId = existing?.groupId || existing?.id || null;
+            const groupRows = groupId
+                ? planningEvents.filter(ev => ev.monthKey === monthKey && (ev.groupId || ev.id) === groupId && Number(ev.day) === Number(day))
+                : [];
+            const selectedNames = groupRows.length ? groupRows.map(ev => ev.employee) : [employee];
+
+            editingEventContext = { employee, day, monthKey, groupId };
+            document.getElementById('event-target-label').textContent = `${day} ${monthsMeta[currentMonthId].name} — sélectionne les agents concernés`;
+            renderEventEmployeePicker(selectedNames);
             document.getElementById('event-title').value = existing?.title || '';
             document.getElementById('event-start').value = existing?.start || '';
             document.getElementById('event-end').value = existing?.end || '';
@@ -1102,53 +1220,122 @@
             document.getElementById('event-modal').style.display = 'flex';
             document.getElementById('event-title').focus();
         }
+
         function closeEventModal() {
             document.getElementById('event-modal').style.display = 'none';
             editingEventContext = null;
         }
-        function savePlanningEvent() {
+
+        function createEventGroupId() {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+                const r = Math.random() * 16 | 0;
+                return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+            });
+        }
+
+        async function savePlanningEvent() {
             if (!editingEventContext) return;
             const title = document.getElementById('event-title').value.trim();
             if (!title) { alert('Saisissez le nom de l’évènement ou de la mission.'); return; }
-            const {employee, day, monthKey} = editingEventContext;
-            planningEvents = planningEvents.filter(ev => !(ev.monthKey === monthKey && ev.employee === employee && Number(ev.day) === Number(day)));
-            planningEvents.push({
-                id: `${monthKey}-${day}-${employee}`,
-                monthKey, year: currentYear, monthId: currentMonthId, day: Number(day), employee,
-                title, start: document.getElementById('event-start').value,
-                end: document.getElementById('event-end').value,
-                place: document.getElementById('event-place').value.trim(),
-                notes: document.getElementById('event-notes').value.trim()
-            });
-            localStorage.setItem('planningEventsV1', JSON.stringify(planningEvents));
+            const selectedEmployees = [...document.querySelectorAll('.event-employee-checkbox:checked')].map(el => el.value);
+            if (!selectedEmployees.length) { alert('Sélectionne au moins un agent.'); return; }
+
+            const { day, monthKey, groupId: oldGroupId } = editingEventContext;
+            const groupId = oldGroupId || createEventGroupId();
+            const previousRows = oldGroupId
+                ? planningEvents.filter(ev => (ev.groupId || ev.id) === oldGroupId)
+                : [];
+            const previousEmployees = previousRows.map(ev => ev.employee);
+
+            // Un agent ne peut être rattaché à deux évènements distincts le même jour.
+            const conflicts = planningEvents.filter(ev =>
+                ev.monthKey === monthKey && Number(ev.day) === Number(day) &&
+                selectedEmployees.includes(ev.employee) && (ev.groupId || ev.id) !== groupId
+            );
+            if (conflicts.length) {
+                alert('Un évènement existe déjà pour : ' + [...new Set(conflicts.map(ev => ev.employee))].join(', ') +
+                    '. Ouvre cet évènement depuis sa case pour le modifier.');
+                return;
+            }
+
+            const payload = selectedEmployees.map(employee => ({
+                group_id: groupId,
+                year: Number(currentYear),
+                month_id: Number(currentMonthId),
+                day: Number(day),
+                employee_name: employee,
+                title,
+                start_time: document.getElementById('event-start').value || null,
+                end_time: document.getElementById('event-end').value || null,
+                place: document.getElementById('event-place').value.trim() || null,
+                notes: document.getElementById('event-notes').value.trim() || null
+            }));
+
+            // Upsert des agents sélectionnés, puis retrait ciblé des agents décochés.
+            const { error } = await supabaseClient.from('planning_events')
+                .upsert(payload, { onConflict: 'group_id,employee_name' });
+            if (error) {
+                console.error('Erreur enregistrement évènement :', error);
+                alert("Erreur d'enregistrement Supabase : " + error.message);
+                return;
+            }
+
+            for (const removedEmployee of previousEmployees.filter(name => !selectedEmployees.includes(name))) {
+                const { error: removeError } = await supabaseClient.from('planning_events')
+                    .delete().eq('group_id', groupId).eq('employee_name', removedEmployee);
+                if (removeError) {
+                    console.error('Erreur retrait agent de l’évènement :', removeError);
+                    alert("L'évènement est enregistré, mais le retrait de " + removedEmployee + " a échoué : " + removeError.message);
+                }
+            }
+
+            planningEvents = planningEvents.filter(ev => (ev.groupId || ev.id) !== groupId);
+            planningEvents.push(...payload.map(mapSupabaseEvent));
             closeEventModal();
             renderTable();
             renderPlanningEventsPrint();
         }
-        function deletePlanningEvent() {
+
+        async function deletePlanningEvent() {
             if (!editingEventContext) return;
-            const {employee, day, monthKey} = editingEventContext;
-            planningEvents = planningEvents.filter(ev => !(ev.monthKey === monthKey && ev.employee === employee && Number(ev.day) === Number(day)));
-            localStorage.setItem('planningEventsV1', JSON.stringify(planningEvents));
+            const groupId = editingEventContext.groupId;
+            if (groupId) {
+                const { error } = await supabaseClient.from('planning_events').delete().eq('group_id', groupId);
+                if (error) { alert("Erreur de suppression Supabase : " + error.message); return; }
+            }
+            planningEvents = planningEvents.filter(ev => (ev.groupId || ev.id) !== groupId);
             closeEventModal();
             renderTable();
             renderPlanningEventsPrint();
         }
+
         function renderPlanningEventsPrint() {
             const box = document.getElementById('events-print-box');
             const list = document.getElementById('events-print-list');
             if (!box || !list) return;
-            const events = getEventsForCurrentMonth().sort((a,b) => a.day-b.day || a.employee.localeCompare(b.employee,'fr'));
+            const events = getEventsForCurrentMonth().sort((a,b) => a.day-b.day || a.title.localeCompare(b.title,'fr'));
             list.innerHTML = '';
             if (!events.length) { list.innerHTML = '<em>Aucun évènement enregistré pour ce mois.</em>'; return; }
+
+            const groups = new Map();
             events.forEach(ev => {
+                const key = ev.groupId || ev.id;
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push(ev);
+            });
+
+            [...groups.values()].sort((a,b) => a[0].day-b[0].day).forEach(group => {
+                const ev = group[0];
                 const item = document.createElement('div');
                 item.className = 'event-print-item';
-                const hours = ev.start || ev.end ? ` — ${ev.start || '…'} à ${ev.end || '…'}` : '';
-                item.innerHTML = `<strong>${ev.day} ${monthsMeta[currentMonthId].name} — ${escapeEventHtml(ev.title)}</strong><br><b>Agent :</b> ${escapeEventHtml(ev.employee)}${hours ? `<br><b>Horaires :</b> ${hours}` : ''}${ev.place ? `<br><b>Lieu :</b> ${escapeEventHtml(ev.place)}` : ''}${ev.notes ? `<br><b>Consignes :</b> ${escapeEventHtml(ev.notes)}` : ''}`;
+                const hours = ev.start || ev.end ? `<br><b>Horaires :</b> ${escapeEventHtml(ev.start || '…')} à ${escapeEventHtml(ev.end || '…')}` : '';
+                const agents = group.map(row => row.employee).sort((a,b) => a.localeCompare(b,'fr')).join(', ');
+                item.innerHTML = `<strong>${ev.day} ${monthsMeta[currentMonthId].name} — ${escapeEventHtml(ev.title)}</strong><br><b>Personnel :</b> ${escapeEventHtml(agents)}${hours}${ev.place ? `<br><b>Lieu :</b> ${escapeEventHtml(ev.place)}` : ''}${ev.notes ? `<br><b>Consignes :</b> ${escapeEventHtml(ev.notes)}` : ''}`;
                 list.appendChild(item);
             });
         }
+
         function escapeEventHtml(value) {
             return String(value || '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
         }
@@ -1202,6 +1389,7 @@
             monthsMeta = buildMonthsMeta(currentYear);
             buildMonthSelectOptions();
             await loadYearDataFromSupabase();
+            await fetchPlanningEvents();
             refreshUI();
         }
 
